@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>LifeOS · Cấp quyền</title>
+  <style>
+    :root { color-scheme: light dark; --accent: #4f46e5; }
+    body { font-family: system-ui, sans-serif; margin: 0; min-height: 100vh; display: grid; place-items: center; background: Canvas; color: CanvasText; }
+    main { width: min(24rem, calc(100% - 2rem)); padding: 1.5rem; border: 1px solid color-mix(in srgb, CanvasText 15%, transparent); border-radius: 12px; }
+    h1 { font-size: 1.25rem; margin: 0 0 1rem; }
+    p { line-height: 1.5; }
+    .note { font-size: .9rem; opacity: .75; }
+    label { display: block; margin: .75rem 0 .25rem; font-size: .9rem; }
+    input { width: 100%; box-sizing: border-box; padding: .6rem; font: inherit; border-radius: 8px; border: 1px solid color-mix(in srgb, CanvasText 30%, transparent); }
+    .actions { display: flex; gap: .5rem; margin-top: 1.25rem; }
+    button { flex: 1; padding: .7rem; font: inherit; border-radius: 8px; border: 1px solid var(--accent); cursor: pointer; background: transparent; color: inherit; }
+    button.primary { background: var(--accent); color: white; }
+    button:disabled { opacity: .5; cursor: wait; }
+    .error { color: #dc2626; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>LifeOS</h1>
+  <p id="status">Đang tải…</p>
+  <p id="error" class="error" role="alert" hidden></p>
+
+  <form id="login" hidden>
+    <p>Đăng nhập để tiếp tục.</p>
+    <label for="email">Email</label>
+    <input id="email" type="email" autocomplete="email" required>
+    <label for="password">Mật khẩu</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <div class="actions"><button class="primary" type="submit">Đăng nhập</button></div>
+  </form>
+
+  <section id="consent" hidden>
+    <p><strong id="client"></strong> muốn truy cập LifeOS của bạn<span id="account"></span>.</p>
+    <p>Quyền truy cập sẽ được gửi về: <strong id="host"></strong></p>
+    <p id="untrusted" class="error" hidden>Cảnh báo: đây không phải địa chỉ của Claude. Chỉ bấm Cho phép nếu bạn chắc chắn mình vừa kết nối ứng dụng này.</p>
+    <p class="note">Claude chỉ đọc được dữ liệu và tạo đề xuất. Mọi thay đổi cần bạn duyệt trong app.</p>
+    <div class="actions">
+      <button id="deny" type="button">Từ chối</button>
+      <button id="approve" class="primary" type="button">Cho phép</button>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+  import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+  import { CONFIG } from './config.js'
+
+  const $ = (id) => document.getElementById(id)
+  const show = (id) => { for (const s of ['login', 'consent']) $(s).hidden = s !== id }
+  const status = (text) => { $('status').textContent = text; $('status').hidden = !text }
+  const fail = (text) => { $('error').textContent = text; $('error').hidden = !text }
+
+  // No persisted session: a password session can write without approval, and this origin may be shared.
+  const supabase = createClient(CONFIG.url, CONFIG.key, { auth: { persistSession: false } })
+  const TRUSTED_HOSTS = ['claude.ai', 'claude.com', 'localhost', '127.0.0.1']
+  const authorizationId = new URLSearchParams(location.search).get('authorization_id')
+
+  async function loadConsent() {
+    status('Đang tải…')
+    const { data, error } = await supabase.auth.oauth.getAuthorizationDetails(authorizationId)
+    status('')
+    // Stale or revoked session: sign out locally and ask for the password again.
+    if (error?.status === 401 || error?.status === 403) {
+      await supabase.auth.signOut({ scope: 'local' })
+      show('login')
+      return fail('Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.')
+    }
+    if (error) return fail(`Không tải được yêu cầu cấp quyền: ${error.message}`)
+    // No authorization_id means the user already consented: go straight back to the client.
+    if (!data.authorization_id) return location.assign(data.redirect_url)
+    $('client').textContent = data.client?.name || 'Một ứng dụng'
+    $('account').textContent = data.user?.email ? ` (tài khoản ${data.user.email})` : ''
+    // Client names are self-registered, so the redirect host is what tells a real Claude from an impostor.
+    const host = new URL(data.redirect_uri).hostname
+    $('host').textContent = host
+    $('untrusted').hidden = TRUSTED_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))
+    status('')
+    show('consent')
+  }
+
+  async function decide(approve) {
+    for (const b of ['approve', 'deny']) $(b).disabled = true
+    fail('')
+    const fn = approve ? supabase.auth.oauth.approveAuthorization : supabase.auth.oauth.denyAuthorization
+    const { data, error } = await fn.call(supabase.auth.oauth, authorizationId, { skipBrowserRedirect: true })
+    if (error) {
+      fail(`Có lỗi: ${error.message}`)
+      for (const b of ['approve', 'deny']) $(b).disabled = false
+      return
+    }
+    status(approve ? 'Đã cho phép. Đang quay lại Claude…' : 'Đã từ chối. Đang quay lại…')
+    show(null)
+    location.assign(data.redirect_url)
+  }
+
+  $('approve').onclick = () => decide(true)
+  $('deny').onclick = () => decide(false)
+
+  $('login').onsubmit = async (e) => {
+    e.preventDefault()
+    fail('')
+    const button = e.submitter
+    button.disabled = true
+    const { error } = await supabase.auth.signInWithPassword({ email: $('email').value, password: $('password').value })
+    button.disabled = false
+    if (error) return fail(error.status === 400 ? 'Email hoặc mật khẩu không đúng.' : `Không đăng nhập được: ${error.message}`)
+    show(null)
+    loadConsent()
+  }
+
+  if (!authorizationId) {
+    status('')
+    fail('Thiếu mã yêu cầu cấp quyền. Hãy bắt đầu lại từ Claude.')
+  } else {
+    const { data } = await supabase.auth.getSession()
+    if (data.session) loadConsent()
+    else { status(''); show('login') }
+  }
+</script>
+</body>
+</html>
